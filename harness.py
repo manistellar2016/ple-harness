@@ -33,6 +33,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
 import types
 from typing import Any
@@ -139,7 +140,9 @@ clearance, code limit, and required format), the objective, and the file and cla
 ledger in a scratch file, not as a deliverable unless the task asks for it.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - Satisfy every hard constraint and write each deliverable exactly where, under the name and in the format the task \
-asks for. Write it early. Only after those hard checks pass in code should you reduce cost, length, or life-cycle cost.
+asks for. Write it early, and if the task asks for a zip, put the first copy at that path before you polish it and \
+keep updating that same file. A run that ends with no file there scores 0. Only after those hard checks pass in code \
+should you reduce cost, length, or life-cycle cost.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
@@ -168,6 +171,110 @@ at the path the task names and recompute each hard constraint in code. If any ha
 recompute it. Do not change a legal design just to make it cheaper during this pass. When every hard check you can \
 recompute passes, answer with no tool call: the path of each deliverable, the key numbers, and which hard checks \
 passed."""
+
+# Runs in the task container. Reads the task text, and for each archive path
+# named there that is missing, zips the newest on-disk copy of each named
+# member. Does not replace an archive that is already present.
+SALVAGE_PY = r"""
+import os
+import re
+import sys
+import zipfile
+
+instruction = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+roots = []
+for path in sys.argv[2:]:
+  if not path or not os.path.isdir(path):
+    continue
+  path = os.path.abspath(path)
+  if any(path == root or path.startswith(root + os.sep) for root in roots):
+    continue
+  roots = [root for root in roots if not root.startswith(path + os.sep)]
+  roots.append(path)
+
+
+def unique(items):
+  seen = []
+  for item in items:
+    if item not in seen:
+      seen.append(item)
+  return seen
+
+
+archives = unique(
+    m.group(1).rstrip(".,);]")
+    for m in re.finditer(r"(/[\w./+-]+\.zip)\b", instruction)
+)
+# `output/submission.zip` also matches the shorter `/submission.zip`.
+archives = [
+    path
+    for path in archives
+    if not any(
+        other != path and other.endswith(path) and len(other) > len(path)
+        for other in archives
+    )
+]
+members = unique(
+    m.group(1)
+    for m in re.finditer(
+        r"`([A-Za-z0-9_][A-Za-z0-9_.+-]*\.[A-Za-z0-9]{1,8})`", instruction
+    )
+    if "/" not in m.group(1) and not m.group(1).lower().endswith(".zip")
+)
+
+
+def wanted_files():
+  found = {name: [] for name in members}
+  if not found:
+    return found
+  for root in roots:
+    for dirpath, dirnames, filenames in os.walk(root):
+      dirnames[:] = [
+          d for d in dirnames if d not in {".git", "proc", "sys", "dev"}
+      ]
+      for filename in filenames:
+        if filename in found:
+          found[filename].append(os.path.join(dirpath, filename))
+  return found
+
+
+def newest(paths):
+  paths = [p for p in paths if os.path.isfile(p) and os.path.getsize(p) > 0]
+  if not paths:
+    return None
+  return max(paths, key=lambda p: (os.path.getmtime(p), os.path.getsize(p)))
+
+
+notes = []
+by_name = wanted_files() if any(not (os.path.isfile(p) and os.path.getsize(p) > 0) for p in archives) else {}
+for dest in archives:
+  if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+    notes.append("kept " + dest)
+    continue
+  chosen = []
+  for name, paths in by_name.items():
+    if name == os.path.basename(dest):
+      continue
+    hit = newest(paths)
+    if hit and os.path.abspath(hit) != os.path.abspath(dest):
+      chosen.append((name, hit))
+  if not chosen:
+    notes.append("no parts for " + dest)
+    continue
+  os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+  with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    for name, hit in chosen:
+      archive.write(hit, arcname=name)
+  notes.append(
+      "wrote "
+      + dest
+      + " with "
+      + str(len(chosen))
+      + " file(s): "
+      + ", ".join(name for name, _hit in chosen)
+  )
+print("\n".join(notes) if notes else "no archive path in the task text")
+"""
 
 
 def tool(
@@ -871,6 +978,10 @@ class Agent:
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
+      # Retries are already exhausted. Package files on disk instead of exiting
+      # with an error, which leaves the grader nothing to score.
+      except openai.OpenAIError as exc:
+        return await self.salvage(str(exc))
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -969,6 +1080,62 @@ class Agent:
     except (CutOff, openai.OpenAIError, OutOfTime):
       text = ""
     return text or self.session.final_message
+
+  async def salvage(self, why: str) -> str:
+    """Packages deliverables already on disk after the model stops answering.
+
+    Does not call the model again. A missing archive named in the task
+    instruction is built from copies of the named member files found on disk.
+    An archive that is already present is left unchanged.
+
+    Args:
+      why: The model error that ended the run.
+
+    Returns:
+      A short final message describing what was packaged.
+    """
+    await self.session.log(
+        "model connection died ("
+        + why[:300]
+        + "); packaging files already on disk"
+    )
+    roots = [
+        root
+        for root in (
+            self.session.workdir,
+            "/tmp",
+            "/filesystem",
+            "/app",
+            "/workspace",
+        )
+        if root
+    ]
+    try:
+      await self.session.write_file("/tmp/ple-salvage.py", SALVAGE_PY)
+      await self.session.write_file(
+          "/tmp/ple-instruction.txt", self.session.instruction or ""
+      )
+      command = " ".join(
+          shlex.quote(part)
+          for part in (
+              "python3",
+              "/tmp/ple-salvage.py",
+              "/tmp/ple-instruction.txt",
+              *roots,
+          )
+      )
+      result = await self.session.exec(command, 180)
+      note = (result.get("output") or "").strip()
+      if result.get("timed_out"):
+        note = (note + "\npackaging timed out").strip()
+    except (taskbridge.TaskError, OSError, RuntimeError) as exc:
+      note = f"packaging failed: {exc}"
+    text = (
+        "The model connection died before the run finished. "
+        + (note or "No deliverable file was found on disk.")
+    )
+    self.session.final_message = text
+    return text
 
   async def connect_mcp(self) -> str:
     """Connects to the task's MCP servers and registers their tools.
