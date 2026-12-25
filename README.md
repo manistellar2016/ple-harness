@@ -30,6 +30,7 @@ The task container has no internet access. The harness reaches only the model en
 |---|---|
 | `submission.yaml` | Pins Hermes `v0.22.2`, installs it, and starts `serve.py` |
 | `serve.py` | Per-task Hermes config, relay, and finish check |
+| `harness.py` | Checklist entry that re-exports the Hermes `solve` function |
 | `thinking_patch.py` | Install-time patch for thinking blocks on the evaluation gateway |
 | `task_env/` | Hermes terminal backend that runs commands in the task container |
 | `taskbridge.py` | Protocol bridge between the evaluator and the harness |
